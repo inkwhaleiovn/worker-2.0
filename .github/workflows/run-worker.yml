@@ -1,0 +1,85 @@
+name: Run InkWhale 2.0 worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      tex_live_year:
+        description: TeX Live version for this worker
+        type: choice
+        options: ["2026", "2025"]
+        default: "2026"
+        required: true
+      preview_slot:
+        description: Unique COMPILE_PREVIEW_SLOT, or leave blank to disable live preview
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: worker-${{ inputs.preview_slot && format('slot-{0}', inputs.preview_slot) || format('texlive-{0}', inputs.tex_live_year) }}
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TEX_LIVE_YEAR: ${{ inputs.tex_live_year }}
+      COMPILE_PREVIEW_SLOT: ${{ inputs.preview_slot }}
+      ENABLE_PNG: ${{ vars.ENABLE_PNG }}
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+      WORKER_NAME: inkwhale-compile-${{ inputs.tex_live_year }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Connect to Tailscale
+        if: vars.TAILSCALE_ENABLED == 'true'
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: ${{ vars.TAILSCALE_TAGS || 'tag:ci' }}
+
+      - name: Authenticate to Docker Hub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "$DOCKERHUB_TOKEN" ]]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+
+      - name: Pull images and start worker
+        env:
+          WORKER_ENV: ${{ secrets.WORKER_ENV }}
+        run: bash scripts/start-worker.sh
+
+      - name: Connect Cloudflare preview tunnel
+        if: inputs.preview_slot != ''
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+        run: bash scripts/start-preview-tunnel.sh
+
+      - name: Run Playwright tests
+        run: bash scripts/run-test.sh
+  
+      - name: Queue next worker run
+        if: success() && vars.WORKER_AUTO_RESTART != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run run-worker.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f "tex_live_year=$TEX_LIVE_YEAR" \
+            -f "preview_slot=$COMPILE_PREVIEW_SLOT"
+
+      - name: Stop worker and remove environment
+        if: always()
+        run: |
+          docker stop --time 45 "$WORKER_NAME" >/dev/null 2>&1 || true
+          docker rm --force "$WORKER_NAME" >/dev/null 2>&1 || true
+          docker rm --force "$WORKER_NAME-tunnel" >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/inkwhale-worker/worker.env"
+          docker logout >/dev/null 2>&1 || true
